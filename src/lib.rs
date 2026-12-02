@@ -188,16 +188,16 @@ fn estimated_capacity(json: &RawValue, options: &Options) -> usize {
 /// Transforms & escapes a JSON String to `JSON.parse('{json}')`
 ///
 /// Single quotes chosen because double quotes are already used in JSON. With single quotes, we only
-/// need to escape strings that include backslashes or single quotes. If we used double quotes, then
-/// there would be no cases that a string doesn't need escaping.
+/// need to escape strings that include backslashes, single quotes, or JavaScript line terminators.
+/// If we used double quotes, then there would be no cases that a string doesn't need escaping.
 ///
 /// # Safety
 ///
 /// The ability to safely escape JSON into a JSON.parse('{json}') relies entirely on 2 things.
 ///
 /// 1. `serde_json`'s ability to correctly escape and format JSON into a [`String`].
-/// 2. JavaScript engines not accepting anything except another unescaped, literal single quote
-///     character to end a string that was opened with it.
+/// 2. Escaping every character disallowed inside a single-quoted JavaScript string literal:
+///     backslashes, single quotes, and ECMAScript line terminators (`\n`, `\r`, U+2028, U+2029).
 ///
 /// # Allocations
 ///
@@ -210,12 +210,22 @@ fn escape_json_parse(json: &RawValue, options: &Options) -> Serialized {
     let mut buf = String::with_capacity(capacity);
     buf.push_str("JSON.parse('");
 
-    // insert a backslash before any backslash or single quote characters to escape them
+    // escape backslashes, single quotes, and JavaScript line terminators so the single-quoted
+    // literal remains valid JavaScript for formatted RawValue whitespace and U+2028/U+2029
     let mut last = 0;
-    for (idx, _) in json.match_indices(|c| c == '\\' || c == '\'') {
+    for (idx, ch) in json.char_indices() {
+        let escaped = match ch {
+            '\\' => "\\\\",
+            '\'' => "\\'",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\u{2028}' => "\\u2028",
+            '\u{2029}' => "\\u2029",
+            _ => continue,
+        };
         buf.push_str(&json[last..idx]);
-        buf.push('\\');
-        last = idx;
+        buf.push_str(escaped);
+        last = idx + ch.len_utf8();
     }
 
     // finish appending the trailing json characters that don't need escaping
@@ -234,4 +244,53 @@ fn escape_json_parse(json: &RawValue, options: &Options) -> Serialized {
     buf.push(')');
 
     Serialized(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Options, RawValue, Serialized};
+
+    #[test]
+    fn escapes_multiline_raw_value() {
+        #[derive(serde::Serialize)]
+        struct Item<'a> {
+            name: &'a str,
+            count: usize,
+        }
+
+        let pretty = serde_json::to_string_pretty(&Item {
+            name: "a\\b'c",
+            count: 2,
+        })
+        .unwrap();
+        let raw = RawValue::from_string(pretty).unwrap();
+        let out = Serialized::new(
+            &raw,
+            &Options {
+                freeze: true,
+                buf: 0,
+            },
+        )
+        .into_string();
+
+        assert!(!out.contains('\n') && !out.contains('\r'));
+        assert_eq!(
+            out,
+            r#"JSON.parse('{\n  "name": "a\\\\b\'c",\n  "count": 2\n}',(_,v)=>Object.freeze(v))"#
+        );
+    }
+
+    #[test]
+    fn escapes_crlf_and_unicode_line_terminators() {
+        let raw =
+            RawValue::from_string("{\r\n  \"v\": \"\\u2028\u{2028}\u{2029}🦀'end\"\r\n}".into())
+                .unwrap();
+        let out = Serialized::new(&raw, &Options::default()).into_string();
+
+        assert!(!out.contains(&['\n', '\r', '\u{2028}', '\u{2029}'][..]));
+        assert_eq!(
+            out,
+            r#"JSON.parse('{\r\n  "v": "\\u2028\u2028\u2029🦀\'end"\r\n}')"#
+        );
+    }
 }
